@@ -7,10 +7,23 @@ from speech_quality import (
     analyze_timed_utterance,
     classify_segmentation_boundaries,
 )
+from meeting_context import asr_quality_review_reasons, should_add_to_meeting_context
 from text_processing import TimedWord
 
 
 class SpeechQualityTests(unittest.TestCase):
+    def test_asr_quality_warnings_require_review_before_translation_context_use(self):
+        reasons = asr_quality_review_reasons(
+            ["low_confidence_words", "possible_fast_speech", "long_internal_pause"]
+        )
+        metadata = {"review_reasons": reasons}
+
+        self.assertEqual(
+            reasons,
+            ["asr_low_confidence_words", "asr_possible_fast_speech"],
+        )
+        self.assertFalse(should_add_to_meeting_context(metadata))
+
     def test_audio_window_metrics_include_level_peak_and_clipping(self):
         metrics = analyze_audio_window(
             np.asarray([0.0, 0.5, -1.0, 0.25], dtype=np.float32)

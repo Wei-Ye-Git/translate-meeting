@@ -11,7 +11,7 @@ from asr import ASR
 from audio_preprocess import highpass
 from config import Config
 from i18n import t
-from terminology import TerminologyManager
+from terminology import TerminologyManager, configured_terminology_paths
 from text_processing import (
     TimedWord,
     clean_repetitions,
@@ -25,9 +25,10 @@ from text_processing import (
 from translator import Translator
 
 
-def iter_wav_chunks(path, chunk_seconds=8.5, overlap_seconds=0.35):
+def iter_wav_chunks(path, chunk_seconds=8.5, overlap_seconds=0.35, *,
+                    start_seconds=0.0, duration_seconds=None):
     """Stream mono 16 kHz PCM WAV windows without loading the whole meeting."""
-    with wave.open(path, "rb") as source:
+    with wave.open(os.fspath(path), "rb") as source:
         if (
             source.getnchannels() != 1
             or source.getframerate() != 16000
@@ -42,9 +43,14 @@ def iter_wav_chunks(path, chunk_seconds=8.5, overlap_seconds=0.35):
         )
         step_frames = max(1, chunk_frames - overlap_frames)
         buffer = np.empty(0, dtype=np.float32)
-        next_start = 0
-        while True:
-            raw = source.readframes(step_frames)
+        rate = source.getframerate()
+        next_start = min(source.getnframes(), max(0, round(start_seconds * rate)))
+        last_frame = source.getnframes()
+        if duration_seconds is not None:
+            last_frame = min(last_frame, next_start + max(0, round(duration_seconds * rate)))
+        source.setpos(next_start)
+        while source.tell() < last_frame:
+            raw = source.readframes(min(step_frames, last_frame - source.tell()))
             if not raw:
                 break
             new_audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
@@ -64,7 +70,7 @@ def write_jsonl_exclusive(path, records):
 
 
 def audio_range_duration(path, start_seconds=0.0, duration_seconds=None):
-    with wave.open(path, "rb") as source:
+    with wave.open(os.fspath(path), "rb") as source:
         total_seconds = source.getnframes() / source.getframerate()
     start = min(total_seconds, max(0.0, start_seconds))
     end = (
@@ -81,13 +87,41 @@ def build_replay_hotwords(terminology, context):
     ) or None
 
 
-def replay(path, output_path, start_seconds=0.0, duration_seconds=None, beam_size=1):
+def deferred_audio_ranges(events, padding_seconds=0.0):
+    sample_rate = 16000
+    latest_versions = {}
+    deferred = []
+    for event in events:
+        if event["event"] == "session_started":
+            sample_rate = event.get("sample_rate", sample_rate)
+        if event["event"] in {"asr_revision", "history_translation"}:
+            index = event.get("record_index", event.get("index"))
+            version = event.get("record_version", event.get("version", 1))
+            latest_versions[index] = max(latest_versions.get(index, 1), version)
+        if event["event"] == "asr_correction_deferred":
+            deferred.append(event)
+    ranges = sorted(
+        (max(0.0, row["start_frame"] / sample_rate - padding_seconds),
+         row["end_frame"] / sample_rate + padding_seconds)
+        for row in deferred
+        if row["record_version"] >= latest_versions.get(row["record_index"], 1)
+        and row["end_frame"] > row["start_frame"]
+    )
+    merged = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def load_replay_models():
     root = os.path.dirname(os.path.abspath(__file__))
     config = Config()
-    terminology = TerminologyManager.from_files([
-        os.path.join(root, config.default_terminology_file),
-        os.path.join(root, config.terminology_file),
-    ])
+    terminology = TerminologyManager.from_files(
+        configured_terminology_paths(root, config)
+    )
     asr = ASR(
         config.whisper_model,
         config.whisper_device,
@@ -102,7 +136,11 @@ def replay(path, output_path, start_seconds=0.0, duration_seconds=None, beam_siz
         intra_threads=config.translate_intra_threads,
         inter_threads=config.translate_inter_threads,
     )
-    end_seconds = start_seconds + duration_seconds if duration_seconds else None
+    return asr, translator, terminology
+
+
+def replay_records(path, models, start_seconds, duration_seconds, beam_size):
+    asr, translator, terminology = models
     records = []
     previous_words = []
     pending_words = []
@@ -111,20 +149,9 @@ def replay(path, output_path, start_seconds=0.0, duration_seconds=None, beam_siz
     processed_audio_seconds = audio_range_duration(path, start_seconds, duration_seconds)
     pending_asr_seconds = 0.0
 
-    for window_start, audio in iter_wav_chunks(path):
-        window_end = window_start + len(audio) / 16000
-        if window_end <= start_seconds:
-            continue
-        if end_seconds is not None and window_start >= end_seconds:
-            break
-        if window_start < start_seconds:
-            trim = int((start_seconds - window_start) * 16000)
-            audio = audio[trim:]
-            window_start = start_seconds
-        if end_seconds is not None and window_start + len(audio) / 16000 > end_seconds:
-            audio = audio[:int((end_seconds - window_start) * 16000)]
-        if not len(audio):
-            continue
+    for window_start, audio in iter_wav_chunks(
+        path, start_seconds=start_seconds, duration_seconds=duration_seconds,
+    ):
         asr_started = time.monotonic()
         words = asr.transcribe(
             highpass(audio, 16000),
@@ -198,8 +225,31 @@ def replay(path, output_path, start_seconds=0.0, duration_seconds=None, beam_siz
         "sentences": len(records),
         "beam_size": beam_size,
     })
+    return records
+
+
+def replay(path, output_path, start_seconds=0.0, duration_seconds=None, beam_size=1):
+    records = replay_records(path, load_replay_models(), start_seconds, duration_seconds, beam_size)
     write_jsonl_exclusive(output_path, records)
     return len(records) - 1
+
+
+def replay_deferred(path, diagnostics_path, output_path, beam_size):
+    with open(diagnostics_path, encoding="utf-8") as source:
+        ranges = deferred_audio_ranges((json.loads(line) for line in source if line.strip()), 0.5)
+    result = [{
+        "event": "deferred_replay_summary",
+        "source": "local_asr_replay_candidate",
+        "input": os.path.abspath(path),
+        "diagnostics": os.path.abspath(diagnostics_path),
+        "ranges": ranges,
+    }]
+    if ranges:
+        models = load_replay_models()
+        for start, end in ranges:
+            result.extend(replay_records(path, models, start, end - start, beam_size)[1:])
+    write_jsonl_exclusive(output_path, result)
+    return len(result) - 1
 
 
 def main():
@@ -211,8 +261,14 @@ def main():
     parser.add_argument("--start", type=float, default=0.0, help=t("cli.start_help"))
     parser.add_argument("--duration", type=float, help=t("cli.duration_help"))
     parser.add_argument("--beam-size", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--deferred-from", help="Replay deferred ASR ranges from this diagnostics JSONL")
     args = parser.parse_args()
-    count = replay(args.wav, args.output, args.start, args.duration, args.beam_size)
+    if args.deferred_from:
+        if args.start or args.duration is not None:
+            parser.error("--deferred-from cannot be combined with --start or --duration")
+        count = replay_deferred(args.wav, args.deferred_from, args.output, args.beam_size)
+    else:
+        count = replay(args.wav, args.output, args.start, args.duration, args.beam_size)
     print(t("cli.replay_complete", count=count, path=args.output))
 
 

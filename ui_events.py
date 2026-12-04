@@ -109,5 +109,11 @@ def apply_result_event(overlay, config, item, live_state, live_state_lock):
         ):
             overlay.mark_history_for_review(visible_index)
             overlay.set_status(t("status.review_sentence", index=first + 1))
+    elif event == "ai_usage":
+        overlay.add_ai_usage(first)
+    elif event == "ai_notice":
+        overlay.show_ai_notice(first)
+    elif event == "ai_terms":
+        overlay.set_ai_terms(first)
     elif event == "status":
         overlay.set_status(first)

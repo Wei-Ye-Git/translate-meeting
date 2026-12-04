@@ -1,6 +1,7 @@
 import os
 import re
 import time
+from collections import Counter
 from contextvars import ContextVar
 from functools import wraps
 
@@ -14,6 +15,16 @@ from translation_segmentation import (
 )
 
 _active_terminology = ContextVar("active_terminology", default=None)
+_ARITHMETIC_OPERATORS = {
+    "plus": r"[+＋加]", "minus": r"[-−－减]",
+    "times": r"[×*乘]", "divided by": r"[/÷除]",
+}
+
+
+def _standalone_negative(text):
+    if re.fullmatch(r"no[.!]?", text.strip(), re.IGNORECASE):
+        return "不！" if text.strip().endswith("!") else "不。"
+    return None
 
 
 def _with_terminology_snapshot(method):
@@ -36,9 +47,10 @@ def translation_quality_issues(source, translated):
     issues = []
     if not translated or not translated.strip():
         return ["empty_translation"]
-    source_numbers = re.findall(r"(?<!\w)\d+(?:[.,/]\d+)*(?!\w)", source)
-    translated_numbers = re.findall(r"(?<!\w)\d+(?:[.,/]\d+)*(?!\w)", translated)
-    if any(number not in translated_numbers for number in source_numbers):
+    number_pattern = r"(?<![A-Za-z0-9_])\d+(?:[.,/]\d+)*(?![A-Za-z0-9_])"
+    source_numbers = re.findall(number_pattern, source)
+    translated_numbers = re.findall(number_pattern, translated)
+    if Counter(source_numbers) - Counter(translated_numbers):
         issues.append("missing_numbers")
     source_words = re.findall(r"[A-Za-z]{2,}", source)
     chinese_range = data("translation.chinese_characters", r"\u4e00-\u9fff")
@@ -48,8 +60,6 @@ def translation_quality_issues(source, translated):
         issues.append("mostly_untranslated")
     elif len(source_words) >= 4 and len(latin_words) > max(3, len(source_words) // 2):
         issues.append("mixed_language_output")
-    translated_units = len(re.findall(f"[{chinese_range}]|[A-Za-z0-9]+", translated))
-    chinese_chars = len(re.findall(f"[{chinese_range}]", translated))
     source_units = len(source_words) + len(source_numbers)
     substantive_source_units = len([
         word for word in source_words
@@ -61,24 +71,42 @@ def translation_quality_issues(source, translated):
             "did", "has", "have", "had", "not", "no", "if", "then", "than",
         }
     ]) + len(source_numbers)
+    equation = re.fullmatch(
+        r"(\d+)\s+(plus|minus|times|divided by)\s+(\d+)\s+"
+        r"(?:equals?|(?:should\s+)?be|is)\s+(\d+)[.!]?",
+        source.strip(), re.IGNORECASE,
+    )
+    compact_equation = False
+    if equation:
+        left, operator, right, result = equation.groups()
+        target_pattern = (
+            rf"(?<!\d){left}\s*{_ARITHMETIC_OPERATORS[operator.lower()]}\s*{right}"
+            rf"\s*(?:[=＝]|应(?:该)?(?:是|等于)|等于|是|为)\s*{result}(?!\d)"
+        )
+        compact_equation = bool(re.search(target_pattern, translated))
     if (
         source_units >= 5
         and substantive_source_units >= 3
-        and (
-            translated_units < max(2, source_units // 2)
-            or (chinese_chars > 0 and chinese_chars < max(4, substantive_source_units * 1.5))
-        )
+        and chinese_chars < max(4, substantive_source_units * 1.2)
+        and not compact_equation
     ):
         issues.append("possible_content_omission")
     if re.search(r"\b(?:not|no|never|without|neither|nor)\b", source, re.IGNORECASE):
+        negation_markers = data("translation.negation_markers", [])
         negation_pattern = "|".join(
             re.escape(marker)
-            for marker in data("translation.negation_markers", [])
+            for marker in sorted(negation_markers, key=len, reverse=True)
         )
-        if not negation_pattern or not re.search(negation_pattern, translated):
+        has_configured_negation = bool(
+            negation_pattern and re.search(negation_pattern, translated)
+        )
+        has_whether = "是否" in translated or "是不是" in translated
+        has_no_matter_whether = "无论是否" in translated or "不论是否" in translated
+        if not has_configured_negation and not has_whether and not has_no_matter_whether:
             issues.append("possible_missing_negation")
     source_contrasts = re.findall(
-        r"\b(?:but|however|although|unless|except|instead|only|at least|at most)\b",
+        r"\b(?:but|although|unless|except|instead|only|at least|at most)\b"
+        r"|(?:^|[.!?;]\s*)however\b",
         source,
         re.IGNORECASE,
     )
@@ -287,6 +315,9 @@ class Translator:
         return snapshot() if callable(snapshot) else self.terminology
 
     def _apply_terms(self, source, translated, terminology=None):
+        negative = _standalone_negative(source)
+        if negative is not None:
+            return negative
         if terminology is None:
             terminology = self._terminology_snapshot()
         if terminology is None:
@@ -354,10 +385,26 @@ class Translator:
 
     @torch.no_grad()
     @_with_terminology_snapshot
+    def retry_translation(self, source, previous):
+        """Try a wider sentence decode, accepting it only if it clears issues."""
+        previous_issues = set(self.quality_issues(source, previous))
+        if not previous_issues or self._token_count(source) > 512:
+            return previous
+        candidate = self._generate_context(source, num_beams=6, max_new_tokens=256)
+        candidate = self.normalize_output(self._apply_terms(source, candidate))
+        candidate_issues = set(self.quality_issues(source, candidate))
+        return candidate if candidate_issues < previous_issues else previous
+
+    @torch.no_grad()
+    @_with_terminology_snapshot
     def translate(self, text: str, quality=False) -> str:
         if not text.strip():
             return ""
         text = text.strip()
+        negative = _standalone_negative(text)
+        if negative is not None:
+            self.last_latency_seconds = 0.0
+            return negative
         source_text = text
         terminology = self._terminology_snapshot()
         glossary_version = getattr(terminology, "version", 0)

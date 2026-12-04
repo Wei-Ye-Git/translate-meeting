@@ -5,11 +5,129 @@ from overlay import Overlay
 
 
 class OverlayStressTests(unittest.TestCase):
-    def test_current_transcript_is_labeled_as_provisional_preview(self):
+    def test_live_preview_is_hidden_by_default_without_a_heading(self):
         overlay = Overlay(font_size=14)
         overlay.root.withdraw()
         try:
-            self.assertEqual(overlay.current_label.cget("text"), "实时预览（内容可能变化）")
+            self.assertEqual(overlay.current_label.cget("text"), "")
+            self.assertFalse(overlay.preview_enabled)
+        finally:
+            overlay.close()
+
+    def test_context_menu_and_preview_toggle(self):
+        overlay = Overlay(font_size=14)
+        overlay.root.withdraw()
+        try:
+            labels = [overlay.menu.entrycget(i, "label") for i in range(overlay.menu.index("end") + 1)]
+            for label in ("模型设置", "使用 AI", "复制全文", "总在最前", "背景色", "透明度", "字体大小", "英文颜色", "中文颜色", "实时预览", "退出"):
+                self.assertIn(label, labels)
+            self.assertTrue(overlay.root.overrideredirect())
+            overlay.preview_var.set(True)
+            overlay._toggle_preview()
+            self.assertEqual(overlay.current_frame.winfo_manager(), "pack")
+            overlay.preview_var.set(False)
+            overlay._toggle_preview()
+            self.assertEqual(overlay.current_frame.winfo_manager(), "")
+        finally:
+            overlay.close()
+
+    def test_resize_supports_all_edges_and_negative_screen_coordinates(self):
+        start = (100, 100, -500, 60, 400, 300)
+        self.assertEqual(Overlay._resized_geometry(start, "nw", 80, 90), (420, 310, -520, 50))
+        self.assertEqual(Overlay._resized_geometry(start, "e", 160, 100), (460, 300, -500, 60))
+        self.assertEqual(Overlay._resized_geometry(start, "s", 100, 125), (400, 325, -500, 60))
+        self.assertEqual(Overlay._resized_geometry(start, "w", 500, 100), (180, 300, -280, 60))
+
+    def test_model_settings_use_compact_window_without_replacing_main_overlay(self):
+        overlay = Overlay(font_size=14)
+        overlay.root.withdraw()
+        try:
+            original_geometry = overlay.root.geometry()
+            overlay.open_model_settings()
+            settings = overlay.settings_window
+            self.assertIsNotNone(settings)
+            self.assertIsNot(settings, overlay.root)
+            self.assertTrue(settings.winfo_exists())
+            self.assertEqual(overlay.root.geometry(), original_geometry)
+            self.assertEqual(settings.minsize(), (520, 340))
+            settings.destroy()
+            overlay.settings_window = None
+        finally:
+            overlay.close()
+
+    def test_term_suggestions_remain_inline(self):
+        overlay = Overlay(font_size=14)
+        overlay.root.withdraw()
+        try:
+            overlay.show_ai_terms()
+            self.assertEqual(overlay.inline_panel.master, overlay.root)
+        finally:
+            overlay.close()
+
+    def test_english_and_chinese_font_colors_are_independent(self):
+        overlay = Overlay(font_size=14)
+        overlay.root.withdraw()
+        try:
+            overlay._set_en_font_color("#ff0000")
+            self.assertEqual(overlay.history_text.tag_cget("en", "foreground"), "#ff0000")
+            self.assertEqual(overlay.history_text.tag_cget("zh", "foreground"), "#f1f3f5")
+            self.assertEqual(overlay.original.cget("fg"), "#ff0000")
+
+            overlay._set_cn_font_color("#0000ff")
+            self.assertEqual(overlay.history_text.tag_cget("en", "foreground"), "#ff0000")
+            self.assertEqual(overlay.history_text.tag_cget("zh", "foreground"), "#0000ff")
+            self.assertEqual(overlay.translation.cget("fg"), "#0000ff")
+
+            overlay._set_font_size(16)
+            self.assertEqual(overlay.history_text.tag_cget("en", "foreground"), "#ff0000")
+            self.assertEqual(overlay.history_text.tag_cget("zh", "foreground"), "#0000ff")
+        finally:
+            overlay.close()
+
+    def test_all_visible_backgrounds_use_same_transparency_color(self):
+        overlay = Overlay(font_size=14)
+        overlay.root.withdraw()
+        try:
+            self.assertEqual(overlay.root.cget("bg"), overlay.background_color)
+            self.assertEqual(overlay.history_text.cget("bg"), overlay.background_color)
+            self.assertEqual(overlay.current_frame.cget("bg"), overlay.background_color)
+            self.assertEqual(overlay.original.cget("bg"), overlay.background_color)
+            self.assertEqual(overlay.translation.cget("bg"), overlay.background_color)
+        finally:
+            overlay.close()
+
+    def test_term_suggestions_include_only_bilingual_terms(self):
+        overlay = Overlay(font_size=14)
+        overlay.root.withdraw()
+        try:
+            overlay.set_ai_terms([{"term": "latency", "translation": "延迟", "evidence": "private quote"}])
+            self.assertEqual(overlay.ai_terms_text(), "latency — 延迟")
+        finally:
+            overlay.close()
+
+    def test_credits_are_displayed_separately_from_dollars(self):
+        overlay = Overlay(font_size=14)
+        overlay.root.withdraw()
+        try:
+            overlay.add_ai_usage({"unit": "credits", "events": [{"credits": 0.125}]})
+            self.assertIn("0.125 credits", overlay.cost_label.cget("text"))
+            overlay.add_ai_usage({"unit": "usd", "events": [{"cost": 0.05}]})
+            self.assertIn("$0.050", overlay.cost_label.cget("text"))
+            self.assertIn("0.125 credits", overlay.cost_label.cget("text"))
+            overlay.add_ai_usage({"unit": "credits", "events": []})
+            self.assertIn("? credits", overlay.cost_label.cget("text"))
+        finally:
+            overlay.close()
+
+    def test_translations_do_not_add_extra_blank_lines(self):
+        overlay = Overlay(font_size=14)
+        overlay.root.withdraw()
+        try:
+            overlay.append_history(0, "first", "")
+            overlay.append_history(1, "second", "translated")
+            overlay.update_history(0, "first translation")
+            self.assertEqual(overlay.history_text.get("1.0", "end-1c"),
+                             "first\nfirst translation\nsecond\ntranslated\n")
         finally:
             overlay.close()
 

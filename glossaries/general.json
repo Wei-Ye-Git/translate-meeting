@@ -55,7 +55,7 @@
   },
   "shift left": {
     "target": "左移",
-    "aliases": ["左移策略", "向左移动"]
+    "aliases": ["左移策略", "向左移动", "左转模式", "左转"]
   },
   "shift-left testing": {
     "target": "测试左移",
@@ -96,7 +96,58 @@
   },
   "ticket": {
     "target": "工单",
-    "aliases": ["机票", "门票"]
+    "aliases": ["票", "机票", "门票"],
+    "asr_variants": ["tickets"]
+  },
+  "Jira": {
+    "target": "Jira",
+    "asr_variants": ["jitter"],
+    "context_terms": ["ticket", "tickets", "portal", "issue", "issues"]
+  },
+  "refinement": {
+    "target": "需求梳理",
+    "aliases": ["改进", "精炼", "完善", "细化"],
+    "asr_variants": ["refinements"]
+  },
+  "Scrum Master": {
+    "target": "Scrum Master",
+    "asr_variants": ["scrum mask", "scrum master"]
+  },
+  "sprint": {
+    "target": "Sprint",
+    "asr_variants": ["spring", "sprints"],
+    "context_terms": ["scrum", "ticket", "backlog", "planning", "refinement"]
+  },
+  "story": {
+    "target": "用户故事",
+    "asr_variants": ["stories"]
+  },
+  "bug": {
+    "target": "缺陷",
+    "aliases": ["虫子", "错误", "臭虫"],
+    "asr_variants": ["bugs"]
+  },
+  "definition of ready": {
+    "target": "就绪定义",
+    "aliases": ["定义已就绪", "准备定义", "准备就绪的定义"],
+    "asr_variants": ["DoR", "DOR", "D O R"]
+  },
+  "invoice": {
+    "target": "发票",
+    "asr_variants": ["invoices"]
+  },
+  "credit note": {
+    "target": "贷项通知单",
+    "asr_variants": ["credit notes"]
+  },
+  "performance harness": {
+    "target": "性能测试框架",
+    "aliases": ["性能工具", "性能工具框架"],
+    "asr_variants": ["performance harnesses"]
+  },
+  "SAST": {
+    "target": "SAST",
+    "asr_variants": ["S A S T", "SASTN"]
   },
   "unit test": {
     "target": "单元测试",
@@ -415,7 +466,9 @@
   },
   "test pyramid": {
     "target": "测试金字塔",
-    "aliases": ["测试塔"]
+    "aliases": ["测试塔", "测试许可"],
+    "asr_variants": ["test permit"],
+    "context_terms": ["unit test", "unit tests", "integration tests"]
   },
   "mutation testing": {
     "target": "变异测试",

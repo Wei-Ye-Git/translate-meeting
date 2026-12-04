@@ -3,9 +3,21 @@ import os
 import re
 import threading
 from copy import deepcopy
+from pathlib import Path
 from queue import Empty, SimpleQueue
 
 from i18n import t
+
+
+def configured_terminology_paths(root, config):
+    """Return shared glossary layers in precedence order for live and replay use."""
+    root = Path(root)
+    paths = [
+        root / config.default_terminology_file,
+        root / config.company_terminology_file,
+        root / config.terminology_file,
+    ]
+    return list(dict.fromkeys(paths))
 
 
 class Terminology:

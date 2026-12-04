@@ -59,8 +59,12 @@ from translator import (
     clear_review_reason,
     set_review_reason,
 )
-from terminology import TerminologyManager
-from meeting_context import MeetingContext, should_add_to_meeting_context
+from terminology import TerminologyManager, configured_terminology_paths
+from meeting_context import (
+    MeetingContext,
+    asr_quality_review_reasons,
+    should_add_to_meeting_context,
+)
 from correction_context import correction_prompt, correction_snapshot_is_current
 from session_archive import AudioRecorder, create_session_directory
 from stable_text import StableText
@@ -71,22 +75,32 @@ from translation_queue import (
     publish_live_translation,
     reset_live_translation,
 )
-from worker_runtime import WorkerRuntime
-from session_history import append_revision, atomic_write_history
+from worker_runtime import WorkerRuntime, CancellationGroup
+from session_history import append_revision, atomic_write_history, render_history
 from speech_quality import (
     analyze_audio_window,
     analyze_timed_utterance,
     classify_segmentation_boundaries,
 )
 from ui_events import apply_result_event, drain_worker_errors, enqueue_result_event
-from asr_pipeline import transcribe_audio_window
+from asr_pipeline import transcribe_audio_window, try_acquire_correction_slot
 from review_extension import load_review_extension
+from importlib import import_module
 from pipeline_metrics import PipelineMetrics, record_capture_time_for_event
 
 
 def main():
     cfg = Config()
     review_backend, selected_ai_cli = load_review_extension(cfg)
+    copilot_state_at_start = (
+        "enabled" if review_backend is not None and selected_ai_cli is not None
+        else "unavailable" if cfg.realtime_copilot_enabled else "disabled"
+    )
+    if review_backend is None:
+        try:
+            review_backend = import_module("local_ai.realtime_copilot")
+        except ImportError:
+            pass
     root_dir = os.path.dirname(os.path.abspath(__file__))
     queue_size = (
         cfg.max_audio_queue_chunks
@@ -105,6 +119,8 @@ def main():
     capture_stop_event = threading.Event()
     capture_done_event = threading.Event()
     asr_done_event = threading.Event()
+    live_audio_active = threading.Event()
+    live_audio_active.set()
     correction_done_event = threading.Event()
     translation_failed_event = threading.Event()
     copilot_done_event = threading.Event()
@@ -117,6 +133,10 @@ def main():
         "round": 0,
         "next_review_at": time.monotonic() + cfg.realtime_copilot_start_delay_seconds,
         "dirty_record_ids": set(),
+        "pending_review_ids": [],
+        "range_review_ids": [],
+        "batch_epoch": 0,
+        "cancel_event": threading.Event(),
 
         "context_summary": "",
         "term_candidates": [],
@@ -169,15 +189,10 @@ def main():
         os.path.join(root_dir, "models", "whisper_base_en"),
         cpu_threads=cfg.whisper_cpu_threads,
     )
-    terminology_path = os.path.join(root_dir, cfg.terminology_file)
-    default_terminology_path = os.path.join(root_dir, cfg.default_terminology_file)
-    terminology = TerminologyManager.from_files(
-        [
-            default_terminology_path,
-            terminology_path,
-        ]
-    )
+    terminology_paths = configured_terminology_paths(root_dir, cfg)
+    terminology = TerminologyManager.from_files(terminology_paths)
     glossary_snapshot_state["snapshot"] = terminology.snapshot()
+    terminology_path = os.path.join(root_dir, cfg.terminology_file)
     if not os.path.isfile(terminology_path):
         print(t("status.local_glossary_missing", path=terminology_path))
     meeting_context = MeetingContext(
@@ -215,9 +230,18 @@ def main():
         whisper_model=cfg.whisper_model,
         whisper_device=cfg.whisper_device,
         translate_device=cfg.translate_device,
-        realtime_copilot_enabled=review_backend is not None,
+        realtime_copilot_enabled=copilot_state_at_start == "enabled",
+        realtime_copilot_state=copilot_state_at_start,
         realtime_ai_cli=selected_ai_cli["provider"] if selected_ai_cli else None,
-        realtime_copilot_model=cfg.realtime_copilot_model or "CLI configured default",
+        realtime_copilot_model=(
+            cfg.realtime_copilot_model
+            or (
+                review_backend.DEFAULT_PI_MODEL
+                if review_backend and selected_ai_cli
+                and selected_ai_cli["provider"] == "pi"
+                else "CLI configured default"
+            )
+        ),
         realtime_copilot_deadline_seconds=cfg.realtime_copilot_deadline_seconds,
         realtime_copilot_interval_seconds=cfg.realtime_copilot_interval_seconds,
         realtime_copilot_cumulative_rounds=cfg.realtime_copilot_cumulative_rounds,
@@ -266,7 +290,8 @@ def main():
 
     def capture_warning_hook(message, category, filename, lineno, file=None, line=None):
         warning_recorder(message, category, filename, lineno, file=file, line=line)
-        previous_warning_hook(message, category, filename, lineno, file=file, line=line)
+        if category.__name__ != "SoundcardRuntimeWarning":
+            previous_warning_hook(message, category, filename, lineno, file=file, line=line)
 
     def snapshot_records():
         with records_lock:
@@ -288,6 +313,51 @@ def main():
         warning_recorder.flush()
         warnings.showwarning = previous_warning_hook
         raise
+    overlay.ai_enabled = copilot_state_at_start == "enabled"
+    overlay.ai_var.set(overlay.ai_enabled)
+    overlay.ai_settings.update({
+        "cli": selected_ai_cli["provider"] if selected_ai_cli else cfg.realtime_ai_cli,
+        "model": cfg.realtime_copilot_model or "github-copilot/gpt-6-luna",
+        "interval": cfg.realtime_copilot_interval_seconds,
+    })
+    ai_settings_state = dict(overlay.ai_settings)
+    overlay.full_history_text = lambda: render_history(*snapshot_records(), Overlay, t)
+
+    def apply_ai_settings(settings):
+        nonlocal selected_ai_cli
+        if review_backend is None:
+            raise ValueError("AI 后端不可用，请检查 CLI 和依赖后重新启动。")
+        cli = ({"provider": "custom", "name": "自定义接口", "command": "custom",
+                "executable": "custom"} if settings["cli"] == "自定义接口"
+               else review_backend.resolve_ai_cli(settings["cli"]))
+        with records_lock:
+            copilot_state["cancel_event"].set()
+            copilot_state["cancel_event"] = threading.Event()
+            selected_ai_cli = cli
+            ai_settings_state.update(settings)
+            copilot_state["pending_review_ids"] = []
+            copilot_state["range_review_ids"] = []
+            copilot_state["batch_epoch"] += 1
+            cfg.realtime_copilot_interval_seconds = settings["interval"]
+            copilot_state["next_review_at"] = time.monotonic() + settings["interval"]
+
+    def toggle_ai(enabled):
+        if enabled and (review_backend is None or selected_ai_cli is None):
+            return False
+        if review_backend is not None:
+            with records_lock:
+                if enabled:
+                    copilot_state["cancel_event"] = threading.Event()
+                    copilot_state["dirty_record_ids"].update(range(len(records)))
+                else:
+                    copilot_state["cancel_event"].set()
+                    copilot_state["batch_epoch"] += 1
+                    copilot_state["pending_review_ids"] = []
+                    copilot_state["range_review_ids"] = []
+        return True
+
+    overlay.on_ai_settings = apply_ai_settings
+    overlay.on_ai_toggle = toggle_ai
     overlay.set_status(
         t("status.mode_complete")
         if cfg.mode == "complete"
@@ -395,6 +465,7 @@ def main():
                 gap_callback=record_audio_queue_drop,
                 drop_callback=record_dropped_audio_chunk,
                 captured_chunk_callback=remember_captured_chunk,
+                warning_recorder=warning_recorder,
                 audio_timeline_sink=audio_recorder,
                 consumer_done_event=asr_done_event,
                 failure_callback=lambda error: report_thread_error(
@@ -558,6 +629,7 @@ def main():
                 "end": end,
                 "version": 1,
                 "captured_at_monotonic": captured_at_for_audio_time(end),
+                "ai_recorded_at": time.monotonic(),
             }
             if window_id is not None:
                 metadata["window_id"] = window_id
@@ -565,13 +637,17 @@ def main():
                 metadata["segment_id"] = segment_id
             if asr_anomaly:
                 metadata["asr_anomaly"] = True
-            if asr_anomaly or is_review_candidate(original) or suspect_asr:
-                reason = (
-                    "asr_implausible_word_rate" if suspect_asr
-                    else "asr_anomaly" if asr_anomaly
-                    else "asr_short_fragment"
-                )
+            review_reasons = asr_quality_review_reasons(quality["issues"])
+            if asr_anomaly:
+                review_reasons.append("asr_anomaly")
+            if is_review_candidate(original):
+                review_reasons.append("asr_short_fragment")
+            if suspect_asr:
+                review_reasons.append("asr_implausible_word_rate")
+            for reason in dict.fromkeys(review_reasons):
                 metadata = set_review_reason(metadata, reason)
+            if quality["issues"]:
+                metadata["asr_quality_issues"] = list(quality["issues"])
             if suspect_asr:
                 metadata["asr_suspect"] = True
             record_metadata.append(metadata)
@@ -610,102 +686,74 @@ def main():
                 quality_issues=quality["issues"],
             )
         publish_result("history_add", index, original, metadata, metadata["version"])
-        enqueue_copilot_review(index)
         if not enqueue_translation(index):
             publish_result("status", t("status.translation_queue_full"), "", None)
+        enqueue_copilot_review(index)
         return index
 
     def enqueue_copilot_review(index):
-        if review_backend is None or stop_event.is_set():
+        if review_backend is None or not overlay.ai_enabled or stop_event.is_set():
             return
         with records_lock:
             copilot_state["dirty_record_ids"].add(index)
 
     def submit_copilot_review():
+        if not overlay.ai_enabled:
+            return None
         now = time.monotonic()
         with records_lock:
-            if not copilot_state["dirty_record_ids"] or now < copilot_state["next_review_at"]:
+            if (not copilot_state["dirty_record_ids"] and not copilot_state["pending_review_ids"]) or now < copilot_state["next_review_at"]:
                 return None
             copilot_state["next_review_at"] = review_backend.next_review_deadline(
                 now, cfg.realtime_copilot_interval_seconds
             )
 
-            dirty_ids = sorted(copilot_state["dirty_record_ids"])
             latest_index = len(records) - 1
-            full_history, new_records = review_backend.build_bounded_review_window(
-                records,
-                record_metadata,
-                dirty_ids,
-                max_records=cfg.realtime_copilot_context_max_records,
-                max_targets=cfg.realtime_copilot_max_target_records,
-            )
-            if not new_records:
+            if not copilot_state["pending_review_ids"]:
+                full_history = review_backend.build_time_review_window(
+                    records, record_metadata, now, ai_settings_state["range_minutes"]
+                )
+                eligible = {item["record_id"] for item in full_history}
+                copilot_state["dirty_record_ids"].intersection_update(eligible)
+                if not copilot_state["dirty_record_ids"]:
+                    return None
+                copilot_state["pending_review_ids"] = [item["record_id"] for item in full_history]
+                copilot_state["range_review_ids"] = list(copilot_state["pending_review_ids"])
+            pending_ids = [item for item in copilot_state["pending_review_ids"] if item < len(records)]
+            copilot_state["pending_review_ids"] = pending_ids
+            if not pending_ids:
                 return None
+            pending_records = [{"record_id": item, "english": records[item][0],
+                                "chinese": records[item][1] or "",
+                                "version": record_metadata[item].get("version", 1)}
+                               for item in pending_ids]
+            request_settings = dict(ai_settings_state)
+            request_cli = dict(selected_ai_cli)
             next_round = copilot_state["round"] + 1
-            target_ids = {item["record_id"] for item in new_records}
-            context_records = [
-                item for item in full_history if item["record_id"] not in target_ids
-            ]
-            target_records = new_records
-            request_payload = {
-                "mode": "selected_history_revision",
-                "round": next_round,
-                "context_window": context_records,
-                "history_window": target_records,
-                "target_record_ids": [item["record_id"] for item in target_records],
-                "new_record_ids": [item["record_id"] for item in new_records],
-                "context_summary": copilot_state["context_summary"],
-                "term_candidates": copilot_state["term_candidates"],
-            }
-
-            payload_chars = len(json.dumps(request_payload, ensure_ascii=False))
-            if payload_chars > cfg.realtime_copilot_max_input_chars:
-                diagnostics.write_event(
-                    "ai_review_context_compressed",
-                    round=next_round,
-                    original_payload_characters=payload_chars,
-                    max_input_characters=cfg.realtime_copilot_max_input_chars,
-                    retained_history_records=len(target_records),
+            try:
+                request_payload, remaining = review_backend.build_review_batch(
+                    pending_records, max_chars=cfg.realtime_copilot_max_input_chars,
+                    round_number=next_round,
+                    context_summary=copilot_state["context_summary"][-cfg.realtime_copilot_context_chars:],
+                    term_candidates=copilot_state["term_candidates"],
+                    context_records=[
+                        {"record_id": item, "english": records[item][0],
+                         "chinese": records[item][1] or "",
+                         "version": record_metadata[item].get("version", 1)}
+                        for item in copilot_state["range_review_ids"]
+                        if max(0, pending_ids[0] - 3) <= item < pending_ids[0]
+                        and item < len(records)
+                    ],
                 )
-                request_payload = {
-                    "mode": "compact_full_history_revision",
-                    "round": next_round,
-                    "context_summary": (
-                        copilot_state["context_summary"]
-                        + "\n"
-                        + "\n".join(
-                            item["english"] + " | " + item["chinese"]
-                            for item in full_history
-                            if item["record_id"] not in {
-                                record["record_id"] for record in new_records
-                            }
-                        )
-                    )[-cfg.realtime_copilot_context_chars:],
-                    "term_candidates": copilot_state["term_candidates"],
-                    "context_window": [],
-                    "history_window": new_records,
-                    "target_record_ids": [item["record_id"] for item in new_records],
-                    "new_record_ids": [item["record_id"] for item in new_records],
-                }
-                target_records = new_records
-
-                payload_chars = len(json.dumps(request_payload, ensure_ascii=False))
-            if payload_chars > cfg.realtime_copilot_max_input_chars:
-                diagnostics.write_event(
-                    "ai_review_deferred", index=latest_index,
-                    reason="request_context_budget_exceeded",
-                    round=next_round,
-                    payload_characters=payload_chars,
-                    max_input_characters=cfg.realtime_copilot_max_input_chars,
-                )
-                copilot_state["context_summary"] = "\n".join(
-                    item["english"] + " | " + item["chinese"]
-                    for item in full_history
-                )[-cfg.realtime_copilot_context_chars:]
-                copilot_state["next_review_at"] = review_backend.next_review_deadline(
-                    now, cfg.realtime_copilot_interval_seconds
-                )
+            except ValueError as error:
+                diagnostics.write_event("ai_review_deferred", index=pending_ids[0], reason=str(error))
+                publish_result("ai_notice", str(error))
+                copilot_state["pending_review_ids"] = pending_ids[1:]
+                copilot_state["dirty_record_ids"].discard(pending_ids[0])
                 return None
+            new_records = target_records = request_payload["history_window"]
+            diagnostics.write_event("ai_review_batch", selected_count=len(target_records),
+                                    remaining_count=len(remaining))
 
             record_ids = [item["record_id"] for item in target_records]
             token = f"{session_id}:{latest_index}:{time.monotonic_ns()}"
@@ -713,6 +761,10 @@ def main():
             for item in record_ids:
                 record_metadata[item]["copilot_review_submitted"] = True
                 record_metadata[item]["copilot_review_token"] = token
+            diagnostics.write_event(
+                "copilot_review_triggered", trigger_id=token, record_ids=record_ids,
+                round=next_round,
+            )
             return {
                 "record_ids": record_ids,
                 "new_record_ids": [item["record_id"] for item in new_records],
@@ -729,6 +781,10 @@ def main():
                 ),
                 "latest_index": latest_index,
                 "token": token,
+                "settings": request_settings,
+                "cli": request_cli,
+                "batch_epoch": copilot_state["batch_epoch"],
+                "cancel_event": CancellationGroup(stop_event, copilot_state["cancel_event"]),
                 "submitted_at": time.monotonic(),
                 "context_summary": copilot_state["context_summary"],
                 "term_candidates": list(copilot_state["term_candidates"]),
@@ -770,6 +826,27 @@ def main():
                     break
 
                 copilot_request = {}
+
+                def capture_ai_response(response):
+                    diagnostics.write_event(
+                        "copilot_response_received", request_id=copilot_request.get("title"),
+                        provider=copilot_request.get("provider"), model=copilot_request.get("model"),
+                        provider_output=response["stdout"], provider_stderr=response["stderr"],
+                    )
+                    provider = task["cli"]["provider"]
+                    usage = review_backend.extract_reported_usage(
+                        provider, response["stdout"], usage_json=response.get("usage_json", "")
+                    )
+                    if provider == "copilot":
+                        usage["unit"] = "credits"
+                    elif (provider in ("pi", "opencode")
+                          and task["settings"]["model"].startswith("github-copilot/")):
+                        usage = {"events": [], "reported": False, "unit": "credits"}
+                    else:
+                        usage["unit"] = "usd"
+                    copilot_request["usage_seen"] = True
+                    publish_result("ai_usage", usage)
+
                 try:
                     current_record_ids = set()
                     with records_lock:
@@ -805,16 +882,21 @@ def main():
                     result = review_backend.review_and_translate(
                         review_target_records,
                         request_payload=review_request_payload,
-                        model=cfg.realtime_copilot_model,
+                        model=task["settings"]["model"],
+                        level=task["settings"]["level"],
+                        api_url=task["settings"].get("api_url", ""),
+                        api_key=task["settings"].get("api_key", ""),
                         deadline_seconds=cfg.realtime_copilot_deadline_seconds,
                         submitted_at=task["submitted_at"],
-                        cancel_event=stop_event,
-                        cli=selected_ai_cli,
+                        cancel_event=task["cancel_event"],
+                        cli=task["cli"],
                         on_request=lambda request: (
                             copilot_request.update(request),
                             diagnostics.write_event(
                                 "copilot_request_started",
                                 request_id=request["title"],
+                                trigger_id=token,
+                                retry_attempt=task["retry_attempt"],
                                 provider=request["provider"],
                                 cli_name=request["cli"],
                                 model=request["model"],
@@ -824,20 +906,13 @@ def main():
                                 record_ids=record_ids,
                                 input_characters=sum(
                                     len(item["english"]) + len(item["chinese"])
-                                    for item in task["history"]
+                                    for item in context_window + review_target_records
                                 ),
                                 github_credits=None,
                                 github_credits_status="not_exposed_by_cli",
                             ),
                         ),
-                        on_response=lambda response: diagnostics.write_event(
-                            "copilot_response_received",
-                            request_id=copilot_request.get("title"),
-                            provider=copilot_request.get("provider"),
-                            model=copilot_request.get("model"),
-                            provider_output=response["stdout"],
-                            provider_stderr=response["stderr"],
-                        ),
+                        on_response=capture_ai_response,
                     )
                     updated_items = []
                     accepted_record_ids = set()
@@ -848,6 +923,13 @@ def main():
                         cumulative_rounds=cfg.realtime_copilot_cumulative_rounds,
                     )
                     for item in validated_result["items"]:
+                        if item.get("fallback_reason"):
+                            diagnostics.write_event("copilot_record_fallback", record_id=item["record_id"],
+                                                    reason=item["fallback_reason"])
+                            updated_items.append({"record_id": item["record_id"], "english": item["english"],
+                                                  "chinese": item["chinese"], "fallback": True})
+                            accepted_record_ids.add(item["record_id"])
+                            continue
                         item_english = item["english"]
                         item_chinese = translator.normalize_output(
                             translator._apply_terms(item_english, item["chinese"])
@@ -867,13 +949,15 @@ def main():
                             "chinese": item_chinese,
                         })
                         accepted_record_ids.add(item["record_id"])
-                    if stop_event.is_set():
-                        raise RuntimeError("Meeting session closed before Copilot candidate was applied")
+                    if task["cancel_event"].is_set():
+                        raise InterruptedError("AI review cancelled")
                     old_records = {}
                     updates = []
                     changed_ids = set()
                     window_content_changed = False
                     with records_lock:
+                        if task["cancel_event"].is_set():
+                            raise InterruptedError("AI review cancelled")
                         applied_record_ids = set()
                         still_current_ids = review_backend.current_review_record_ids(
                             records, record_metadata, task["history"], record_ids,
@@ -889,11 +973,13 @@ def main():
                                 continue
                             record_index = item["record_id"]
                             old_en, old_zh = records[record_index]
+                            if item.get("fallback"):
+                                item["chinese"] = old_zh
                             changed = item["english"] != old_en
                             translated_changed = item["chinese"] != old_zh
                             old_records[record_index] = (old_en, old_zh)
                             metadata = record_metadata[record_index]
-                            metadata["copilot_completed"] = True
+                            metadata["copilot_completed"] = not item.get("fallback", False)
                             metadata["copilot_latency_seconds"] = result["latency_seconds"]
                             if changed or translated_changed:
                                 if changed:
@@ -939,8 +1025,9 @@ def main():
                             "history_window_update",
                             updates, None, None,
                         )
+                    fallback_ids = {item["record_id"] for item in updated_items if item.get("fallback")}
                     for record_id in accepted_record_ids:
-                        if record_id not in {item["record_id"] for item in updates}:
+                        if record_id not in fallback_ids and record_id not in {item["record_id"] for item in updates}:
                             enqueue_translation(record_id)
                     if updates:
                         for item in updates:
@@ -955,6 +1042,7 @@ def main():
                                 "current_en": item["english"],
                                 "current_zh": item["chinese"],
                                 "reason": "ai_cli_history_window",
+                                "request_id": copilot_request.get("title"),
                                 "latency_seconds": result["latency_seconds"],
                                 "audio_verified": False,
                             })
@@ -971,6 +1059,20 @@ def main():
                         copilot_state["dirty_record_ids"].difference_update(
                             applied_record_ids
                         )
+                        if copilot_state["batch_epoch"] == task["batch_epoch"]:
+                            completed = set(applied_record_ids)
+                            rejected = set(record_ids) - completed
+                            for item in rejected:
+                                attempts = copilot_state["retry_counts"].get(item, 0) + 1
+                                copilot_state["retry_counts"][item] = attempts
+                                if attempts > cfg.realtime_copilot_max_retries:
+                                    completed.add(item)
+                                    copilot_state["dirty_record_ids"].discard(item)
+                                    diagnostics.write_event("ai_review_record_unprocessed", record_id=item)
+                                    publish_result("ai_notice", f"AI 未能处理记录 {item + 1}；请检查诊断日志。")
+                            copilot_state["pending_review_ids"] = [
+                                item for item in copilot_state["pending_review_ids"] if item not in completed
+                            ]
                         for item in applied_record_ids:
                             copilot_state["retry_counts"].pop(item, None)
                         copilot_state["context_summary"] = validated_result[
@@ -981,7 +1083,7 @@ def main():
                                 "term_candidates"
                             ]
                     save_history_file()
-                    write_timestamped_history()
+                    publish_result("ai_terms", validated_result["term_candidates"])
                     diagnostics.write_event(
                         "ai_review_context_updated",
                         round=task["round"],
@@ -1011,16 +1113,22 @@ def main():
                         output=result.get("raw_response"),
                         provider_usage=result.get("provider_usage", {}),
                         latency_seconds=result["latency_seconds"],
-                        outcome="applied",
+                        outcome="applied" if updates else "no_change",
                         github_credits=None,
                         github_credits_status="not_exposed_by_cli",
                     )
                     release_copilot_window(record_ids, token)
-                    with records_lock:
-                        copilot_state["dirty_record_ids"].difference_update(accepted_record_ids)
-                        for item in accepted_record_ids:
-                            copilot_state["retry_counts"].pop(item, None)
                 except Exception as error:
+                    if task["cancel_event"].is_set():
+                        if copilot_request and not copilot_request.get("usage_seen"):
+                            unit = "credits" if (task["cli"]["provider"] == "copilot" or task["settings"]["model"].startswith("github-copilot/")) else "usd"
+                            publish_result("ai_usage", {"events": [], "reported": False, "unit": unit})
+                        diagnostics.write_event("copilot_review_skipped", record_ids=record_ids, reason="cancelled")
+                        release_copilot_window(record_ids, token, fallback_translation=True)
+                        continue
+                    if copilot_request and not copilot_request.get("usage_seen"):
+                        unit = "credits" if (task["cli"]["provider"] == "copilot" or task["settings"]["model"].startswith("github-copilot/")) else "usd"
+                        publish_result("ai_usage", {"events": [], "reported": False, "unit": unit})
                     if copilot_request:
                         diagnostics.write_event(
                             "copilot_request_completed",
@@ -1044,6 +1152,13 @@ def main():
                                 retryable_ids.append(item)
                             else:
                                 copilot_state["dirty_record_ids"].discard(item)
+                        if copilot_state["batch_epoch"] == task["batch_epoch"]:
+                            exhausted = set(task["new_record_ids"]) - set(retryable_ids)
+                            copilot_state["pending_review_ids"] = [
+                                item for item in copilot_state["pending_review_ids"] if item not in exhausted
+                            ]
+                            if exhausted:
+                                publish_result("ai_notice", f"AI 未能处理 {len(exhausted)} 条记录；请检查诊断日志。")
 
                     diagnostics.write_event(
                         "ai_review_retry_decision",
@@ -1074,10 +1189,6 @@ def main():
 
     def save_history_file():
         save_history_snapshot(os.path.join(session_dir, cfg.history_file))
-
-    def write_timestamped_history():
-        timestamped_file = f"meeting_transcript_{session_id}.txt"
-        save_history_snapshot(os.path.join(session_dir, timestamped_file))
 
     def save_history_snapshot(history_path):
         with history_save_lock:
@@ -1271,6 +1382,7 @@ def main():
                 words=len(timed_words),
                 beam_size=beam_size,
                 seconds=round(result.latency_seconds, 3),
+                model_lock_wait_seconds=round(result.lock_wait_seconds, 3),
                 audio_seconds=round(result.audio_seconds, 3),
                 queue_wait_seconds=round(max(
                     0.0, time.monotonic() - source_chunks[0].captured_at
@@ -1434,6 +1546,11 @@ def main():
                     if chunk.end_frame > context_start and chunk.start_frame < context_end
                 ]
                 if not context_chunks:
+                    diagnostics.write_event(
+                        "asr_correction_deferred", record_index=index, record_version=expected_version,
+                        start_frame=target_start, end_frame=target_end, reason="audio_outside_buffer",
+                    )
+                    correction_candidates.remove(candidate)
                     continue
                 actual_start = max(context_start, context_chunks[0].start_frame)
                 actual_end = min(context_end, context_chunks[-1].end_frame)
@@ -1472,8 +1589,10 @@ def main():
                 or not audio_queue.empty()
             ):
                 try:
+                    live_audio_active.clear()
                     chunk = audio_queue.get(timeout=0.3)
                 except queue.Empty:
+                    live_audio_active.set()
                     if capture_done_event.is_set():
                         break
                     if (
@@ -1531,9 +1650,9 @@ def main():
                         publish_live_reset()
                         if time.monotonic() - last_history_flush >= cfg.history_flush_seconds:
                             save_history_file()
-                            write_timestamped_history()
                             last_history_flush = time.monotonic()
                     continue
+                live_audio_active.set()
                 audio_queue.task_done()
                 if not isinstance(chunk, AudioChunk):
                     continue
@@ -1567,7 +1686,6 @@ def main():
 
                 if time.monotonic() - last_history_flush >= cfg.history_flush_seconds:
                     save_history_file()
-                    write_timestamped_history()
                     last_history_flush = time.monotonic()
 
                 if chunk.gap_before or (
@@ -2074,6 +2192,11 @@ def main():
                                 int(timed_words[-1].end * cfg.samplerate),
                             )
                 enqueue_ready_corrections(force=True)
+                for index, start, end, _, _, _, version in correction_candidates:
+                    diagnostics.write_event(
+                        "asr_correction_deferred", record_index=index, record_version=version,
+                        start_frame=start, end_frame=end, reason="shutdown_pending",
+                    )
             except Exception as error:
                 try:
                     report_thread_error(t("worker.asr"), error)
@@ -2109,15 +2232,6 @@ def main():
                             expected_version,
                         ):
                             continue
-                    # Yield to live audio when the capture queue is backed up.
-                    wait_started = time.monotonic()
-                    while (
-                        not stop_event.is_set()
-                        and audio_queue.qsize() > 0
-                        and time.monotonic() - wait_started < cfg.correction_max_audio_wait_seconds
-                    ):
-                        time.sleep(0.05)
-
                     with glossary_snapshot_lock:
                         glossary_snapshot = glossary_snapshot_state["snapshot"]
                     asr_prompt = glossary_snapshot.asr_prompt(
@@ -2125,10 +2239,22 @@ def main():
                         max_terms=cfg.asr_glossary_prompt_terms,
                         include_always=False,
                     )
+                    filtered_audio = highpass(context_audio, cfg.samplerate)
+                    waiting_at = time.monotonic()
+                    while not stop_event.is_set():
+                        if try_acquire_correction_slot(audio_queue, asr_lock, live_audio_active):
+                            break
+                        stop_event.wait(0.05)
+                    else:
+                        diagnostics.write_event(
+                            "asr_correction_deferred", record_index=index, record_version=expected_version,
+                            start_frame=target_start, end_frame=target_end, reason="shutdown_pending",
+                        )
+                        continue
                     correction_started = time.monotonic()
-                    with asr_lock:
+                    try:
                         corrected_words = asr.transcribe(
-                            highpass(context_audio, cfg.samplerate),
+                            filtered_audio,
                             initial_prompt=build_asr_prompt(prompt) or None,
                             hotwords=asr_prompt or None,
                             condition_on_previous_text=cfg.asr_condition_on_previous_text,
@@ -2136,6 +2262,9 @@ def main():
                             repetition_penalty=cfg.asr_repetition_penalty,
                             max_initial_timestamp=cfg.asr_max_initial_timestamp,
                         )
+                    finally:
+                        correction_finished = time.monotonic()
+                        asr_lock.release()
                     diagnostics.write_event(
                         "asr_correction_candidate",
                         glossary_version=getattr(glossary_snapshot, "version", 0),
@@ -2149,7 +2278,8 @@ def main():
                             len(context_audio) / cfg.samplerate, 3
                         ),
                         beam_size=cfg.asr_correction_beam_size,
-                        seconds=round(time.monotonic() - correction_started, 3),
+                        seconds=round(correction_finished - correction_started, 3),
+                        slot_wait_seconds=round(correction_started - waiting_at, 3),
                         words=len(corrected_words),
                         original=expected_original,
                         candidate=words_to_text(corrected_words),
@@ -2258,11 +2388,16 @@ def main():
                                     "asr_implausible_word_rate",
                                     "asr_anomaly",
                                     "asr_short_fragment",
+                                    "asr_low_confidence_words",
+                                    "asr_possible_fast_speech",
+                                    "asr_sparse_output",
+                                    "asr_pause_boundary_fragment",
                                 ):
                                     updated_metadata = clear_review_reason(
                                         updated_metadata, review_reason
                                     )
                                 updated_metadata.pop("asr_suspect", None)
+                                updated_metadata.pop("asr_quality_issues", None)
                                 record_metadata[index].clear()
                                 record_metadata[index].update(updated_metadata)
                                 metadata = updated_metadata
@@ -2271,6 +2406,8 @@ def main():
                             diagnostics.write_event(
                                 "asr_revision",
                                 index=index,
+                                record_index=index,
+                                record_version=metadata["version"],
                                 start=round(target_start / cfg.samplerate, 3)
                                 if target_start is not None else None,
                                 end=round(target_end / cfg.samplerate, 3)
@@ -2298,9 +2435,9 @@ def main():
                                 metadata,
                                 version=metadata["version"],
                             )
+                            enqueue_copilot_review(index)
                             if not enqueue_translation(index):
                                 publish_result("status", t("status.corrected_translation_queue_full"), "", None)
-                            enqueue_copilot_review(index)
                     elif correction_rejection_reason:
                         diagnostics.write_event(
                             "asr_correction_rejected",
@@ -2536,7 +2673,7 @@ def main():
                         )
                         if cfg.translation_retry_count:
                             try:
-                                translated = translator.translate(original, quality=True)
+                                retry_chinese = translator.retry_translation(original, translated)
                                 diagnostics.write_event(
                                     "translation_quality_retry_result",
                                     index=index,
@@ -2544,9 +2681,11 @@ def main():
                                     window_id=window_id,
                                     segment_id=segment_id,
                                     english=original,
-                                    chinese=translated,
-                                    issues=translator.quality_issues(original, translated),
+                                    chinese=retry_chinese,
+                                    changed=retry_chinese != translated,
+                                    issues=translator.quality_issues(original, retry_chinese),
                                 )
+                                translated = retry_chinese
                             except Exception as error:
                                 issues.append("translation_retry_failed")
                                 diagnostics.increment_quality("translation_retry_failures")
@@ -2615,6 +2754,7 @@ def main():
                             english=original,
                             chinese=translated,
                             record_index=index,
+                            record_version=translation_version,
                             window_id=window_id,
                             segment_id=segment_id,
                         )
@@ -2632,6 +2772,8 @@ def main():
                         else:
                             revision_metadata = None
                     if current:
+                        if revision_metadata.get("review"):
+                            enqueue_copilot_review(index)
                         if remaining_issues:
                             publish_result("history_review", index, "", None, version=translation_version)
                             publish_result(
@@ -2648,6 +2790,8 @@ def main():
                                 "previous_zh": revision_metadata.get("previous_translation", ""),
                                 "current_en": original,
                                 "current_zh": translated,
+                                "reason": "local_asr_correction",
+                                "audio_verified": False,
                             })
                         if translator.last_latency_seconds > cfg.translation_timeout_seconds:
                             publish_result(
@@ -2799,7 +2943,6 @@ def main():
             )
         audio_recorder.close()
         saved_records, _ = snapshot_records()
-        write_timestamped_history()
         save_history_file()
         print(t("status.session_saved", count=len(saved_records), path=session_dir))
         diagnostics.write_event(

@@ -1,6 +1,7 @@
 import queue
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -26,6 +27,16 @@ class AudioWarningRecorder:
         self.details = {}
         self.observed_ranges = {}
         self._lock = threading.Lock()
+        self._capture_context = threading.local()
+
+    @contextmanager
+    def capture_read(self, start_frame, chunk_frames):
+        """Associate backend warnings with the requested read, not a measured gap."""
+        self._capture_context.frames = (start_frame, start_frame + chunk_frames)
+        try:
+            yield
+        finally:
+            self._capture_context.frames = None
 
     def __call__(self, message, category, filename, lineno, file=None, line=None):
         key = (category.__name__, str(message), filename, lineno)
@@ -40,11 +51,19 @@ class AudioWarningRecorder:
                     "first_observed_at": observed_at,
                     "first_observed_monotonic": observed_monotonic,
                     "observations": [],
+                    "capture_reads": [],
                 }
             self.observed_ranges[key]["last_observed_at"] = observed_at
             self.observed_ranges[key]["last_observed_monotonic"] = observed_monotonic
             if len(self.observed_ranges[key]["observations"]) < 256:
                 self.observed_ranges[key]["observations"].append(observed_at)
+            frames = getattr(self._capture_context, "frames", None)
+            if frames is not None:
+                reads = self.observed_ranges[key]["capture_reads"]
+                if reads and reads[-1]["start_frame"] == frames[0]:
+                    reads[-1]["count"] += 1
+                else:
+                    reads.append({"start_frame": frames[0], "end_frame": frames[1], "count": 1})
 
     def flush(self):
         with self._lock:
@@ -216,18 +235,25 @@ def capture_loop(device, samplerate, chunk_frames, out_queue: queue.Queue,
                  gap_callback=None, diagnostic_callback=None, capture_stats=None,
                   audio_timeline_sink=None, consumer_done_event=None,
                   failure_callback=None, drop_callback=None,
-                  captured_chunk_callback=None):
+                   captured_chunk_callback=None, warning_recorder=None):
     next_frame = 0
     current_device = device
     last_audio_time = time.monotonic()
     reconnect_attempt = 0
     outage_started_at = None
     last_progress_reported_chunk = 0
+    next_warning_flush = time.monotonic() + 10.0
     while not stop_event.is_set():
         try:
             with current_device.recorder(samplerate=samplerate) as input_recorder:
                 while not stop_event.is_set():
-                    data = input_recorder.record(numframes=chunk_frames)
+                    read_context = (warning_recorder.capture_read(next_frame, chunk_frames)
+                                    if warning_recorder is not None else nullcontext())
+                    with read_context:
+                        data = input_recorder.record(numframes=chunk_frames)
+                    if warning_recorder is not None and time.monotonic() >= next_warning_flush:
+                        warning_recorder.flush()
+                        next_warning_flush = time.monotonic() + 10.0
                     if data.ndim > 1:
                         data = np.mean(data, axis=1)
                     audio = data.astype(np.float32)

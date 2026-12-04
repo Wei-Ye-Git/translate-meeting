@@ -1,6 +1,17 @@
 from collections import deque
 
 
+def asr_quality_review_reasons(issues):
+    """Map actionable ASR warnings to review markers without treating pauses as errors."""
+    reviewable = {
+        "low_confidence_words": "asr_low_confidence_words",
+        "possible_fast_speech": "asr_possible_fast_speech",
+        "possible_sparse_asr": "asr_sparse_output",
+        "possible_pause_boundary_fragment": "asr_pause_boundary_fragment",
+    }
+    return [reviewable[issue] for issue in dict.fromkeys(issues or []) if issue in reviewable]
+
+
 def should_add_to_meeting_context(metadata):
     """Keep suspect and fragmentary ASR out of prompts; translation review is orthogonal."""
     metadata = metadata or {}
@@ -18,6 +29,7 @@ def should_add_to_meeting_context(metadata):
         not metadata.get("asr_suspect")
         and not metadata.get("asr_anomaly")
         and not asr_review_reasons.intersection(reasons)
+        and not any(reason.startswith("asr_") for reason in reasons)
     )
 
 

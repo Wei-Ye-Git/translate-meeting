@@ -7,6 +7,31 @@ from translator import Translator
 
 
 class TranslatorCT2Tests(unittest.TestCase):
+    def test_retry_runs_a_fresh_decode_and_keeps_the_better_translation(self):
+        translator = Translator.__new__(Translator)
+        translator.terminology = None
+        translator.ct2_model = object()
+        translator.tokenizer = MagicMock()
+        translator.tokenizer.encode.return_value = [1, 0]
+        translator._generate_ct2 = MagicMock(side_effect=["我们批准。", "我们没有批准预算。"])
+        source = "We did not approve the budget."
+        retry = getattr(translator, "retry_translation", None)
+        self.assertIsNotNone(retry)
+        self.assertEqual(retry(source, "我们批准了。"), "我们批准了。")
+        self.assertEqual(retry(source, "我们批准。"), "我们没有批准预算。")
+        self.assertEqual(translator._generate_ct2.call_count, 2)
+
+    def test_standalone_negative_response_does_not_go_to_model(self):
+        translator = Translator.__new__(Translator)
+        translator.terminology = None
+        translator.cache = {}
+        translator.ct2_model = object()
+        translator.tokenizer = MagicMock()
+        translator.tokenizer.encode.return_value = [1, 0]
+        translator._generate_ct2 = MagicMock(return_value="号")
+        self.assertEqual(translator.translate_with_context("No.", ["Does the test pass?"]), "不。")
+        translator._generate_ct2.assert_not_called()
+
     def test_ct2_model_is_used_when_available(self):
         translator = Translator.__new__(Translator)
         translator.device = "cpu"

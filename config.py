@@ -28,6 +28,7 @@ class Config:
     translate_inter_threads: int = 1
     terminology_file: str = "terminology.json"
     default_terminology_file: str = "glossaries/general.json"
+    company_terminology_file: str = "glossaries/company-rib.json"
     overlay_alpha: float = 0.92
     font_size: int = 18
     history_file: str = "meeting_transcript.txt"
@@ -49,7 +50,6 @@ class Config:
     max_result_queue_items: int = 500
     shutdown_join_timeout_seconds: float = 5.0
     preview_max_pending_audio_chunks: int = 1
-    correction_max_audio_wait_seconds: float = 1.0
     context_max_sentences: int = 4
     context_max_chars: int = 480
     translation_retry_count: int = 1
@@ -59,12 +59,12 @@ class Config:
     asr_timeout_seconds: float = 30.0
     translation_timeout_seconds: float = 20.0
     live_translation_quality: bool = False
-    realtime_copilot_enabled: bool = False
+    realtime_copilot_enabled: bool = True
     realtime_copilot_model: str = ""
-    realtime_ai_cli: str = "opencode"
+    realtime_ai_cli: str = "pi"
     realtime_copilot_deadline_seconds: float = 60.0
-    realtime_copilot_start_delay_seconds: float = 20.0
-    realtime_copilot_interval_seconds: float = 30.0
+    realtime_copilot_start_delay_seconds: float = 180.0
+    realtime_copilot_interval_seconds: float = 180.0
     realtime_copilot_cumulative_rounds: int = 1
     realtime_copilot_context_chars: int = 1200
     realtime_copilot_max_retries: int = 1

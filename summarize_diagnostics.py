@@ -33,8 +33,10 @@ def summarize(path):
     issue_counts = Counter()
     event_counts = Counter()
     asr_latencies = []
+    asr_lock_waits = []
     asr_audio_seconds = 0.0
     correction_latencies = []
+    correction_slot_waits = []
     translation_latencies = []
     history_queue_waits = []
     subtitle_audio_to_ui = {}
@@ -58,9 +60,12 @@ def summarize(path):
     copilot_usage_events = []
     copilot_input_characters = 0
     copilot_started = 0
+    copilot_retried = 0
+    copilot_state = None
     copilot_completed = 0
     copilot_applied = 0
     copilot_failed_or_discarded = 0
+    copilot_no_change = 0
     rows = []
     pipeline_counts = Counter()
     runtime_warning_counts = {}
@@ -72,17 +77,25 @@ def summarize(path):
             rows.append(json.loads(line))
 
     explicit_quality_issues = set()
+    legacy_explicit_quality_issues = set()
     for event in rows:
         event_name = event.get("event", "unknown")
-        if "issue" not in event or not event_name.endswith("quality"):
+        index = event.get("record_index", event.get("index"))
+        if "issue" not in event or event_name != "translation_quality" or index is None:
             continue
-        issue_key = (event["issue"], event.get("record_index", event.get("index")))
-        explicit_quality_issues.add(issue_key)
+        issue_key = (event["issue"], index)
+        version = event.get("record_version")
+        if version is None:
+            legacy_explicit_quality_issues.add(issue_key)
+        else:
+            explicit_quality_issues.add((*issue_key, version))
 
     for event in rows:
         event_name = event.get("event", "unknown")
         event_counts[event_name] += 1
-        if event_name == "session_finished":
+        if event_name == "session_started":
+            copilot_state = event.get("realtime_copilot_state")
+        elif event_name == "session_finished":
             runtime_warning_counts = event.get("runtime_warning_counts", {})
             for warning, count in event.get("warning_counts", {}).items():
                 runtime_warning_counts[warning] = max(
@@ -118,7 +131,7 @@ def summarize(path):
             "asr_window", "asr_window_no_text", "asr_segmentation",
             "transcript_segment", "transcript_segment_dropped",
             "transcript_segment_rejected",
-            "history_record_dropped", "asr_correction_decision",
+            "history_record_dropped", "asr_correction_decision", "asr_correction_deferred",
             "translation_quality_retry", "translation_quality_retry_result",
             "ui_events_shed_summary", "ui_queue_backlog", "audio_gap",
             "audio_timeline_gap", "audio_device_reconnect", "audio_queue_drop",
@@ -130,16 +143,25 @@ def summarize(path):
             issue_counts[issue] += 1
         for item in event.get("issues", []):
             issue_key = (item, event.get("record_index", event.get("index")))
-            if event_name == "history_translation" and issue_key in explicit_quality_issues:
-                continue
+            if event_name == "translation_quality_retry_result":
+                continue  # Intermediate diagnostics; count the retained translation instead.
+            if event_name == "history_translation":
+                version = event.get("record_version")
+                if (issue_key in legacy_explicit_quality_issues
+                        or (*issue_key, version) in explicit_quality_issues):
+                    continue
             issue_counts[item] += 1
         if issue and event_name.endswith("quality"):
             issue_counts[issue] += 1
         if event_name == "asr_result":
             asr_latencies.append(float(event.get("seconds", 0.0)))
+            if "model_lock_wait_seconds" in event:
+                asr_lock_waits.append(float(event["model_lock_wait_seconds"]))
             asr_audio_seconds += float(event.get("audio_seconds", 0.0))
         elif event_name in {"asr_correction", "asr_correction_candidate"}:
             correction_latencies.append(float(event.get("seconds", 0.0)))
+            if "slot_wait_seconds" in event:
+                correction_slot_waits.append(float(event["slot_wait_seconds"]))
         elif event_name in {"history_translation", "live_translation"}:
             translation_latencies.append(float(event.get("seconds", 0.0)))
         elif event_name == "translation_started" and "queue_wait_seconds" in event:
@@ -154,6 +176,7 @@ def summarize(path):
                 subtitle_ui_queue.setdefault(kind, []).append(float(queue_delay))
         elif event_name == "copilot_request_started":
             copilot_started += 1
+            copilot_retried += bool(event.get("retry_attempt"))
             copilot_input_characters += int(event.get("input_characters", 0))
         elif event_name == "copilot_request_completed":
             copilot_completed += 1
@@ -163,6 +186,8 @@ def summarize(path):
                 copilot_applied += 1
             elif outcome == "failed_or_discarded":
                 copilot_failed_or_discarded += 1
+            elif outcome == "no_change":
+                copilot_no_change += 1
             usage = event.get("provider_usage", {})
             for item in usage.get("events", []) if isinstance(usage, dict) else []:
                 copilot_usage_events.append(item)
@@ -183,6 +208,7 @@ def summarize(path):
         "asr_result_count": len(asr_latencies),
         "asr_latency_p50_seconds": _percentile(asr_latencies, 0.5),
         "asr_latency_p95_seconds": _percentile(asr_latencies, 0.95),
+        "asr_model_lock_wait_p95_seconds": _percentile(asr_lock_waits, 0.95),
         "asr_real_time_factor": (
             round(total_asr_seconds / asr_audio_seconds, 3)
             if asr_audio_seconds else None
@@ -190,6 +216,7 @@ def summarize(path):
         "asr_correction_count": len(correction_latencies),
         "asr_correction_latency_p50_seconds": _percentile(correction_latencies, 0.5),
         "asr_correction_latency_p95_seconds": _percentile(correction_latencies, 0.95),
+        "asr_correction_slot_wait_p95_seconds": _percentile(correction_slot_waits, 0.95),
         "translation_count": len(translation_latencies),
         "translation_latency_p50_seconds": _percentile(translation_latencies, 0.5),
         "translation_latency_p95_seconds": _percentile(translation_latencies, 0.95),
@@ -227,8 +254,12 @@ def summarize(path):
         "audio_capture_overflow_warnings": audio_capture_overflows,
         "audio_capture_discontinuity_warnings": audio_capture_discontinuities,
         "copilot_request_count": copilot_started,
+        "copilot_state": copilot_state,
+        "copilot_review_trigger_count": event_counts["copilot_review_triggered"],
+        "copilot_retry_request_count": copilot_retried,
         "copilot_completed_count": copilot_completed,
         "copilot_applied_count": copilot_applied,
+        "copilot_no_change_count": copilot_no_change,
         "copilot_failed_or_discarded_count": copilot_failed_or_discarded,
         "copilot_requests_per_session_hour": (
             round(copilot_started * 3600 / session_elapsed, 2)

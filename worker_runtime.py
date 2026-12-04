@@ -3,6 +3,14 @@
 import threading
 
 
+class CancellationGroup:
+    def __init__(self, *events):
+        self.events = events
+
+    def is_set(self):
+        return any(event.is_set() for event in self.events)
+
+
 class WorkerRuntime:
     """Own worker threads and route uncaught failures without stopping peers."""
 

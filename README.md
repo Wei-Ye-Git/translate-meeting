@@ -7,7 +7,7 @@
 
 ## 中文
 
-Meeting Translate 是一个面向 Windows 的实时字幕翻译工具。它从电脑扬声器回环设备采集音频，使用本地 Whisper 模型识别英文，并使用本地 MarianMT 模型翻译成中文，在桌面浮窗中显示双语字幕和历史记录；可选通过已授权的 OpenCode/GitHub Copilot 按上下文修订单句并翻译。
+Meeting Translate 是一个面向 Windows 的实时字幕翻译工具。它从电脑扬声器回环设备采集音频，使用本地 Whisper 模型识别英文，并使用本地 MarianMT 模型翻译成中文，在桌面浮窗中显示双语字幕和历史记录；默认通过 Pi CLI 对已定稿文本进行限量上下文复核和翻译，可通过环境变量关闭。
 
 ### 特性
 
@@ -48,24 +48,24 @@ Meeting Translate 是一个面向 Windows 的实时字幕翻译工具。它从�
 
 关闭字幕窗口后，程序停止采集并尝试收尾、补齐翻译和保存会话。后台任务超过退出等待预算时，会记录未结束的 worker 和待处理翻译数。定稿翻译以记录 ID 去重，不阻塞英文识别；积压时优先处理已定稿的句子。
 
-#### 实时 AI CLI 增强
+#### 实时 AI CLI 复核
 
-可选 AI CLI 扩展、agent、用量工具与扩展测试可放在本地 `local_ai/`；该目录和 `.opencode/` 被 Git 默认忽略，因为其内容可能依赖本机授权或配置。扩展默认关闭；仅在本机已安装并获准使用时，设置 `MEETING_COPILOT_ENABLED=1` 启用：
+AI CLI 扩展、agent、用量工具与扩展测试随项目源码提供。Pi 默认开启；在本机安装并使用 GitHub Copilot 登录 pi 后即可随默认启动运行。如需关闭：
 
 ```powershell
-$env:MEETING_COPILOT_ENABLED = '1' # 启用可选扩展
-$env:MEETING_AI_CLI = 'opencode' # 默认选择 OpenCode
-# $env:MEETING_AI_MODEL = 'provider/model' # 可选
+$env:MEETING_COPILOT_ENABLED = '0' # 显式关闭 AI CLI 复核
+# $env:MEETING_AI_CLI = 'opencode' # 可选 CLI；默认 pi
+# $env:MEETING_AI_MODEL = 'github-copilot/gpt-6-luna' # 可选覆盖；pi 默认使用 low 推理
 .\run-complete.bat
 ```
 
-若扩展目录、所选 CLI 或它所需的 agent 文件缺失，则继续运行本地识别和翻译并记录原因。`MEETING_AI_CLI` 也可明确选用 `claude`、`gemini`、`codex` 或 `copilot`；不会因为 OpenCode 不可用而自动切换服务。默认启动约 20 秒后允许首次请求，此后每 30 秒串行复核，最多一次 60 秒，符合条件的失败最多重试一次。本地翻译不等待 AI；实时预览仅走本地翻译。虽然 CLI 在本机执行，配置的上游模型仍可能接收会议文字；音频不会交给 CLI。
+若扩展目录或所选 CLI 缺失，则继续运行本地识别和翻译并记录原因。会话启动事件区分 `disabled`、`unavailable` 和 `enabled`。Pi 实时复核默认使用 `github-copilot/gpt-6-luna`、low 推理；每次请求都启动独立、无会话的 pi CLI。设置 `MEETING_AI_MODEL` 可覆盖模型；`MEETING_AI_CLI` 可指定其他 CLI，默认 pi 不可用时尝试 OpenCode。默认启动约 180 秒后允许首次请求，此后每 180 秒检查一次待复核记录，有候选才发起请求；单次最多 60 秒，符合条件的失败最多重试一次。本地翻译不等待 AI；实时预览仅走本地翻译。虽然 CLI 在本机执行，配置的上游模型仍可能接收会议文字；音频不会交给 CLI。
 
 AI 可根据已出现的会议内容提出术语候选，记录在会话 `ai_term_candidates.json`。候选不自动加入共享术语表；只有后续上下文出现匹配线索时才用于 ASR 提示。
 
 AI 修订属于文本上下文推断，不是音频确认；修订及超时/错误跳过会记录在会话 `diagnostics.jsonl`，采纳的文本变更记录在 `meeting_revisions.jsonl`。诊断日志还会逐请求保存实际发送的 prompt/文本窗口、所选 CLI 返回内容、结果、模型（若可确定）、耗时，以及 CLI 明确返回的 token/cost 元数据。日志是本地文件，但包含完整会议文字，按敏感数据保护。
 
-GitHub Copilot credits 不会通过 CLI 调用接口逐请求返回，因此项目不会估算或伪报 credits；汇总中会显示 `copilot_github_credits: null` 和原因。若 CLI 明确提供 token/cost，则另外汇总这些原始 provider usage 数据，它们不等同于 GitHub 账户 credits。查看单场频率与耗时：
+Copilot CLI 支持将每次请求的用量写入 JSON；窗口在收到 `totalNanoAiu` 时按十亿 nano-AIU 等于一个 AIU 显示 credits。pi/OpenCode 路径未提供该字段时显示未知，不估算。历史诊断汇总工具仍显示 `copilot_github_credits: null`；原始 token/cost 不等同于 GitHub 账户 credits。查看单场频率与耗时：
 
 ```bat
 .venv\Scripts\python.exe summarize_diagnostics.py "sessions\meeting_<timestamp>\diagnostics.jsonl"
@@ -81,6 +81,12 @@ GitHub Copilot credits 不会通过 CLI 调用接口逐请求返回，因此项�
 #### 术语表维护
 
 `glossaries/general.json` 收录可复用的通用术语，本地 `terminology.json` 用于会议或用户私有词条。复盘时从已核实的修订中持续补充：先人工确认 ASR 变体、标准写法和中文译法，再更新目标术语对应条目；不将 AI 自动输出、未核实的人名或低置信 ASR 猜测直接加入术语表。修改 JSON 后会热加载，新增术语只在证据确认后纳入。
+
+### 窗口与 AI 设置
+
+字幕浮窗无标题栏；按住左键拖动，可移动窗口或拖动边缘/角调整大小，右键打开菜单。模型设置打开紧凑的独立窗口，主字幕窗口保持显示；术语建议仍在主窗口内显示。菜单中的英文颜色和中文颜色可分别调整。默认只显示历史记录，可在菜单启用实时预览。模型设置在本次运行中生效，不会保存到磁盘；自定义接口按 OpenAI Chat Completions 格式请求完整 HTTPS 地址，API Key 仅保存在进程内。所选 CLI 或自定义服务可能将会议文字发送至第三方，请确认授权后使用。
+
+AI 默认选择 pi 和 `github-copilot/gpt-6-luna`（low），找不到 pi 时尝试 OpenCode。内容范围默认为最近五分钟，并按记录边界保留完整句段；超出单次请求大小时按顺序分批，批次之间传递摘要及邻近记录，而不是让每个请求都看到全文。单条记录过大、服务商限制或重试失败时会提示并记入诊断日志，不会静默截断。右下角分别累计提供方明确报告的美元费用和 Copilot CLI 报告的 AIU credits，不混加不同单位；若某单位的请求费用未知则显示 `?`。可在右键菜单“术语建议”查看中英术语。关闭“使用 AI”会取消正在执行的 CLI 调用并丢弃未完成的结果；自定义 HTTP 请求可能仍需等待网络超时。
 
 ### 模型
 
@@ -132,6 +138,12 @@ ASR/翻译正文、逐词时间戳和音频质量指标可能包含或关联敏�
 ```
 
 报告统计每类质量 issue 次数、ASR/纠错/翻译耗时 P50/P95、定稿翻译排队时间 P50/P95，以及英文预览、实时中文、定稿英文/中文的音频到 UI 应用延迟和 UI 队列耗时。还分别报告采集设备重连时间线缺口、低延迟队列跳过块、ASR 检测到的帧间隙及过期音频帧；Soundcard discontinuity/underflow/overflow 告警是独立的设备信号，不能直接当作丢帧计数。旧诊断没有采集时钟和上屏时间，新增端到端分位数只会出现在新会话中。快速语速、低置信词、长停顿或 ASR 稀疏都是规则触发的候选信号，需结合对应音频和人工校订稿判断；不能据此自动宣称漏音或改变识别文本。
+
+新会话按周期汇总 Soundcard 告警，其中 `capture_reads` 指向触发警告的 WAV 读取块范围。ASR 诊断将实时推理耗时、模型锁等待和二次识别等待时长分开。实时识别忙时不会启动新的二次识别；已经开始的模型调用会正常完成。缓冲区过期或退出时未处理的二次识别记录为 `asr_correction_deferred`，可从 WAV 离线生成候选，不覆盖原有转写：
+
+```bat
+.venv\Scripts\python.exe replay_audio.py "sessions\meeting_<timestamp>\meeting_audio.wav" --deferred-from "sessions\meeting_<timestamp>\diagnostics.jsonl" --beam-size 4 --output "sessions\meeting_<timestamp>\deferred_candidates.jsonl"
+```
 
 诊断日志包含 ASR/翻译耗时、队列积压、识别到的音频间隙、设备重连、采集层间断警告，以及采集和 WAV 的帧数/时长。设备重连时，估算的时间缺口会在 WAV 中以静音填充；估算值不等同于声卡报告的精确丢失量。
 
@@ -212,7 +224,7 @@ sentence-level translation instead of one large context batch.
 
 Meeting Translate is a local, real-time subtitle translator for Windows. It captures computer audio through a speaker loopback device, transcribes English with a local Whisper model, translates it into Chinese with a local MarianMT model, and displays bilingual captions and history in a desktop overlay.
 
-The optional AI CLI extension can be installed locally in the Git-ignored `local_ai/` directory, which may contain machine-specific authorization or configuration. It is disabled by default; set `MEETING_COPILOT_ENABLED=1` to opt in when the extension is installed and approved. OpenCode is the default provider; other providers require explicit selection via `MEETING_AI_CLI`. If the extension or selected CLI is unavailable, the application continues locally. The provider may receive committed meeting text and bounded context; the CLI does not receive audio. Reviews start after 20 seconds, repeat every 30 seconds, and have a 60-second deadline.
+The AI CLI extension, usage tools, and extension tests are included in the project source. Pi is the default and requires a local installation plus GitHub Copilot authentication. Set `MEETING_COPILOT_ENABLED=0` to disable it. Pi uses `github-copilot/gpt-6-luna` with low thinking and starts a fresh, sessionless CLI process for each request. Set `MEETING_AI_MODEL` to override the model; select a CLI with `MEETING_AI_CLI`. If pi is unavailable, the application tries OpenCode. The provider may receive committed meeting text and bounded context; the CLI does not receive audio. Reviews start after 180 seconds, repeat every 180 seconds, and have a 60-second deadline.
 
 ### Features
 

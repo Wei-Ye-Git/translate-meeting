@@ -1,6 +1,7 @@
 """Bounded ASR-window construction and decoding for a meeting timeline."""
 
 from dataclasses import dataclass
+from time import monotonic
 
 import numpy as np
 
@@ -21,6 +22,22 @@ class ASRWindowResult:
     issue: str | None = None
     primary_error: Exception | None = None
     retry_error: Exception | None = None
+    lock_wait_seconds: float = 0.0
+
+
+def try_acquire_correction_slot(audio_queue, asr_lock, live_audio_active=None):
+    """Background decoding may take an idle model, never queue behind live decoding."""
+    def live_pending():
+        return not audio_queue.empty() or (
+            live_audio_active is not None and live_audio_active.is_set()
+        )
+
+    if live_pending() or not asr_lock.acquire(blocking=False):
+        return False
+    if live_pending():
+        asr_lock.release()
+        return False
+    return True
 
 
 def transcribe_audio_window(
@@ -69,33 +86,37 @@ def transcribe_audio_window(
     audio = highpass(audio, sample_rate)
     primary_error = None
     retry_error = None
-    try:
+    latency_seconds = 0.0
+    lock_wait_seconds = 0.0
+
+    def decode(beam):
+        nonlocal latency_seconds, lock_wait_seconds
+        waiting_at = monotonic()
         with asr_lock:
-            words = asr.transcribe(
-                audio,
-                initial_prompt=build_asr_prompt(recent_context) or None,
-                hotwords=matching_terms or None,
-                beam_size=beam_size,
-                repetition_penalty=repetition_penalty,
-                max_initial_timestamp=max_initial_timestamp,
-            )
-    except Exception as error:
-        primary_error = error
-        try:
-            with asr_lock:
-                words = asr.transcribe(
+            started_at = monotonic()
+            lock_wait_seconds += started_at - waiting_at
+            try:
+                return asr.transcribe(
                     audio,
                     initial_prompt=build_asr_prompt(recent_context) or None,
                     hotwords=matching_terms or None,
-                    beam_size=1,
+                    beam_size=beam,
                     repetition_penalty=repetition_penalty,
                     max_initial_timestamp=max_initial_timestamp,
                 )
+            finally:
+                latency_seconds += monotonic() - started_at
+
+    try:
+        words = decode(beam_size)
+    except Exception as error:
+        primary_error = error
+        try:
+            words = decode(1)
         except Exception as retry_error_value:
             retry_error = retry_error_value
             words = []
 
-    latency_seconds = asr.last_latency_seconds
     timed_words = [
         TimedWord(
             (audio_start / sample_rate) + word.start,
@@ -125,4 +146,5 @@ def transcribe_audio_window(
         issue,
         primary_error,
         retry_error,
+        lock_wait_seconds,
     )

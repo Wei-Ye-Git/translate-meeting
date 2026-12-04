@@ -5,11 +5,75 @@ import json
 import os
 import os
 import tempfile
+from pathlib import Path
 
 from terminology import Terminology
 
 
 class TerminologyTests(unittest.TestCase):
+    def test_configured_terminology_preserves_glossary_layer_precedence(self):
+        from terminology import configured_terminology_paths
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            glossary_paths = [
+                root / "general.json",
+                root / "company.json",
+                root / "local.json",
+            ]
+            for path, target in zip(glossary_paths, ("general", "company", "local")):
+                path.write_text(json.dumps({"term": {"target": target}}), encoding="utf-8")
+            config = type("ConfigStub", (), {
+                "default_terminology_file": "general.json",
+                "company_terminology_file": "company.json",
+                "terminology_file": "local.json",
+            })()
+
+            paths = configured_terminology_paths(root, config)
+            terms = Terminology.from_files(paths)
+
+        self.assertEqual(paths, glossary_paths)
+        self.assertEqual(terms.entries["term"]["target"], "local")
+
+    def test_meeting_topic_terms_are_available_and_normalize_asr_variants(self):
+        terms = Terminology.from_file(str(Path(__file__).parents[2] / "glossaries" / "general.json"))
+
+        self.assertEqual(
+            terms.normalize_source("The refinement starts next sprint. Scrum mask."),
+            "The refinement starts next sprint. Scrum Master.",
+        )
+        self.assertEqual(
+            terms.apply(
+                "The ticket is ready for the performance harness.",
+                "机票已准备好，性能工具已就绪。",
+            ),
+            "工单已准备好，性能测试框架已就绪。",
+        )
+
+    def test_jira_asr_variant_requires_work_item_context(self):
+        terms = Terminology.from_file(str(Path(__file__).parents[2] / "glossaries" / "general.json"))
+
+        self.assertEqual(
+            terms.normalize_source("The jitter ticket is open in the portal."),
+            "The Jira ticket is open in the portal.",
+        )
+        self.assertEqual(
+            terms.normalize_source("There is jitter in the audio."),
+            "There is jitter in the audio.",
+        )
+
+    def test_shift_left_alias_is_only_rewritten_with_matching_source(self):
+        terms = Terminology.from_file(str(Path(__file__).parents[2] / "glossaries" / "general.json"))
+        self.assertEqual(terms.apply("We talk about shift left.", "我们谈论左转模式。"), "我们谈论左移。")
+        self.assertEqual(terms.apply("Then turn left.", "然后左转。"), "然后左转。")
+
+    def test_test_permit_asr_variant_requires_unit_testing_context(self):
+        terms = Terminology.from_file(str(Path(__file__).parents[2] / "glossaries" / "general.json"))
+        self.assertEqual(terms.normalize_source("Remember the test permit: unit tests are common."),
+                         "Remember the test pyramid: unit test are common.")
+        self.assertEqual(terms.normalize_source("The driver needs a test permit."),
+                         "The driver needs a test permit.")
+
     def setUp(self):
         self.terms = Terminology({
             "pipeline": {

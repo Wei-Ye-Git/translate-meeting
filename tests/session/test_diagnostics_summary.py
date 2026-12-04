@@ -11,10 +11,14 @@ class DiagnosticsSummaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "diagnostics.jsonl")
             rows = [
+                {"event": "session_started", "realtime_copilot_state": "enabled"},
+                {"event": "copilot_review_triggered"},
                 {"event": "asr_quality", "issue": "possible_fast_speech"},
                 {"event": "asr_quality", "issue": "low_confidence_words"},
                 {"event": "translation_quality", "issue": "missing_numbers",
                  "record_index": 1},
+                {"event": "translation_quality_retry_result", "index": 1,
+                 "issues": ["missing_numbers"]},
                 {"event": "history_translation", "index": 1,
                  "issues": ["missing_numbers"]},
                 {"event": "translation_started", "queue_wait_seconds": 0.1},
@@ -52,7 +56,7 @@ class DiagnosticsSummaryTests(unittest.TestCase):
                  "latency_seconds": 0.8, "provider_usage": {"events": [
                      {"tokens": {"input": 40, "output": 12}, "cost": 0.01}
                  ]}, "elapsed_seconds": 11.0},
-                {"event": "copilot_request_started", "input_characters": 60,
+                {"event": "copilot_request_started", "input_characters": 60, "retry_attempt": 1,
                  "elapsed_seconds": 20.0},
                 {"event": "copilot_request_completed", "outcome": "failed_or_discarded",
                  "latency_seconds": 1.2, "elapsed_seconds": 22.0},
@@ -94,6 +98,9 @@ class DiagnosticsSummaryTests(unittest.TestCase):
             4,
         )
         self.assertEqual(report["copilot_request_count"], 2)
+        self.assertEqual(report["copilot_state"], "enabled")
+        self.assertEqual(report["copilot_review_trigger_count"], 1)
+        self.assertEqual(report["copilot_retry_request_count"], 1)
         self.assertEqual(report["copilot_applied_count"], 1)
         self.assertEqual(report["copilot_failed_or_discarded_count"], 1)
         self.assertEqual(report["copilot_requests_per_session_hour"], 327.27)

@@ -4,9 +4,11 @@ import os
 import tempfile
 import unittest
 import wave
+from pathlib import Path
 
 import numpy as np
 
+import replay_audio
 from replay_audio import (
     audio_range_duration,
     build_replay_hotwords,
@@ -17,6 +19,21 @@ from terminology import Terminology
 
 
 class ReplayAudioTests(unittest.TestCase):
+    def test_deferred_ranges_merge_and_skip_superseded_records(self):
+        select = getattr(replay_audio, "deferred_audio_ranges", None)
+        self.assertIsNotNone(select)
+        rows = [
+            {"event": "session_started", "sample_rate": 16000},
+            {"event": "asr_correction_deferred", "record_index": 5, "record_version": 1,
+             "start_frame": 16000, "end_frame": 48000},
+            {"event": "asr_correction_deferred", "record_index": 6, "record_version": 2,
+             "start_frame": 32000, "end_frame": 64000},
+            {"event": "asr_correction_deferred", "record_index": 7, "record_version": 1,
+             "start_frame": 160000, "end_frame": 192000},
+            {"event": "asr_revision", "record_index": 7, "version": 2},
+        ]
+        self.assertEqual(select(rows), [(1.0, 4.0)])
+
     def test_hotwords_include_only_recently_spoken_terms(self):
         terms = Terminology({
             "AI": {"target": "AI", "asr_always": True},
@@ -52,10 +69,14 @@ class ReplayAudioTests(unittest.TestCase):
             chunks = list(
                 iter_wav_chunks(path, chunk_seconds=0.00025, overlap_seconds=0.0000625)
             )
+            selection = list(iter_wav_chunks(Path(path), start_seconds=2 / 16000,
+                                             duration_seconds=2 / 16000))
 
         self.assertEqual([chunk[0] for chunk in chunks], [0.0, 3 / 16000])
         self.assertEqual([len(chunk[1]) for chunk in chunks], [4, 2])
         self.assertAlmostEqual(float(chunks[0][1][1]), 0.5, places=4)
+        self.assertEqual(selection[0][0], 2 / 16000)
+        self.assertEqual(selection[0][1].tolist(), [-0.5, 32767 / 32768])
 
     def test_audio_range_duration_does_not_count_overlap_windows_twice(self):
         with tempfile.TemporaryDirectory() as directory:
